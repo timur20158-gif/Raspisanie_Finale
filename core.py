@@ -849,6 +849,13 @@ def init_db():
             'created_at TEXT)'
         )
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_session_grp ON session_exams(faculty, group_name, exam_date)')
+        cursor.execute(
+            'CREATE TABLE IF NOT EXISTS mascot_media_cache ('
+            'platform TEXT NOT NULL, '
+            'art_name TEXT NOT NULL, '
+            'media_id TEXT NOT NULL, '
+            'PRIMARY KEY (platform, art_name))'
+        )
 
         cursor.execute(
             'CREATE TABLE IF NOT EXISTS queue_slots ('
@@ -1987,13 +1994,55 @@ def pick_session_mascot_art(faculty_code, group_name, is_closed=False):
     return 'marten_session'
 
 
+def get_cached_mascot_media(platform, art_name):
+    try:
+        with db_connection() as conn:
+            row = conn.execute(
+                'SELECT media_id FROM mascot_media_cache WHERE platform = ? AND art_name = ? LIMIT 1',
+                (platform, art_name),
+            ).fetchone()
+            return row[0] if row else None
+    except Exception:
+        return None
+
+
+def set_cached_mascot_media(platform, art_name, media_id):
+    if not media_id:
+        return
+    try:
+        with db_connection() as conn:
+            conn.execute(
+                'INSERT INTO mascot_media_cache (platform, art_name, media_id) VALUES (?, ?, ?) '
+                'ON CONFLICT(platform, art_name) DO UPDATE SET media_id = excluded.media_id',
+                (platform, art_name, str(media_id)),
+            )
+    except Exception:
+        pass
+
+
+def delete_cached_mascot_media(platform, art_name):
+    try:
+        with db_connection() as conn:
+            conn.execute(
+                'DELETE FROM mascot_media_cache WHERE platform = ? AND art_name = ?',
+                (platform, art_name),
+            )
+    except Exception:
+        pass
+
+
 def send_mascot_art(chat_id, art_name, caption_html, reply_markup=None):
-    """Отправляет иллюстрацию маскота (куницы) из папки assets/ с подписью и кэшированием file_id.
+    """Отправляет иллюстрацию маскота (куницы) из папки assets/ с постоянным кэшированием file_id.
     Автоматически переключается на новогодние арты с 1 декабря по 15 февраля."""
     effective_art = resolve_mascot_art_name(art_name)
     if len(str(caption_html or '')) <= 1024:
         with _MASCOT_LOCK:
             cached_fid = _MASCOT_TG_FILE_IDS.get(effective_art)
+        if not cached_fid:
+            cached_fid = get_cached_mascot_media('tg', effective_art)
+            if cached_fid:
+                with _MASCOT_LOCK:
+                    _MASCOT_TG_FILE_IDS[effective_art] = cached_fid
         if cached_fid:
             try:
                 return bot.send_photo(
@@ -2006,6 +2055,7 @@ def send_mascot_art(chat_id, art_name, caption_html, reply_markup=None):
             except Exception:
                 with _MASCOT_LOCK:
                     _MASCOT_TG_FILE_IDS.pop(effective_art, None)
+                delete_cached_mascot_media('tg', effective_art)
 
         fpath = _find_mascot_file_raw(effective_art)
         if fpath:
@@ -2019,8 +2069,10 @@ def send_mascot_art(chat_id, art_name, caption_html, reply_markup=None):
                         parse_mode='HTML',
                     )
                 if getattr(m, 'photo', None):
+                    fid = m.photo[-1].file_id
                     with _MASCOT_LOCK:
-                        _MASCOT_TG_FILE_IDS[effective_art] = m.photo[-1].file_id
+                        _MASCOT_TG_FILE_IDS[effective_art] = fid
+                    set_cached_mascot_media('tg', effective_art, fid)
                 return m
             except Exception as e_art:
                 print(f'Ошибка отправки арта маскота {effective_art}: {e_art}')

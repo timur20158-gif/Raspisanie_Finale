@@ -5,6 +5,7 @@ import queue
 import re
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from datetime import datetime, timedelta
 
@@ -138,8 +139,19 @@ def notify_vk_group_users(faculty_code, group_name, plain_text, exclude_vk_id=No
         enqueue_vk_msg(uid, plain_text)
 
 
+_VK_UPLOAD_INSTANCE = None
+_VK_UPLOAD_LOCK = threading.Lock()
+
+
+def _get_vk_uploader():
+    global _VK_UPLOAD_INSTANCE
+    if _VK_UPLOAD_INSTANCE is None and _VK_SESSION is not None:
+        _VK_UPLOAD_INSTANCE = VkUpload(_VK_SESSION)
+    return _VK_UPLOAD_INSTANCE
+
+
 def _get_vk_mascot_attachment(art_name, peer_id):
-    """Загружает арт маскота Яши из assets/ в VK и кэширует attachment с учётом сезона (1 дек — 15 фев)."""
+    """Возвращает кэшированный attachment Яши (RAM + SQLite) и загружает в VK только при первом обращении."""
     if not art_name or _VK_SESSION is None:
         return None
     effective_art = core.resolve_mascot_art_name(art_name)
@@ -147,20 +159,33 @@ def _get_vk_mascot_attachment(art_name, peer_id):
         cached = _VK_MASCOT_CACHE.get(effective_art)
     if cached:
         return cached
+
+    db_cached = core.get_cached_mascot_media('vk', effective_art)
+    if db_cached:
+        with _VK_MASCOT_LOCK:
+            _VK_MASCOT_CACHE[effective_art] = db_cached
+        return db_cached
+
     fpath = core._find_mascot_file_raw(effective_art)
     if not fpath:
         return None
-    try:
-        upload = VkUpload(_VK_SESSION)
-        res = upload.photo_messages(fpath, peer_id=peer_id)
-        if res:
-            p = res[0]
-            att = f'photo{p["owner_id"]}_{p["id"]}'
-            with _VK_MASCOT_LOCK:
-                _VK_MASCOT_CACHE[effective_art] = att
-            return att
-    except Exception as e:
-        print(f'Ошибка загрузки арта Яши в VK ({effective_art}): {e}')
+    with _VK_UPLOAD_LOCK:
+        with _VK_MASCOT_LOCK:
+            cached_again = _VK_MASCOT_CACHE.get(effective_art)
+        if cached_again:
+            return cached_again
+        try:
+            upload = _get_vk_uploader()
+            res = upload.photo_messages(fpath, peer_id=peer_id)
+            if res:
+                p = res[0]
+                att = f'photo{p["owner_id"]}_{p["id"]}'
+                with _VK_MASCOT_LOCK:
+                    _VK_MASCOT_CACHE[effective_art] = att
+                core.set_cached_mascot_media('vk', effective_art, att)
+                return att
+        except Exception as e:
+            print(f'Ошибка загрузки арта Яши в VK ({effective_art}): {e}')
     return None
 
 
@@ -173,6 +198,7 @@ def send_vk_mascot_art(vk, peer_id, art_name, text, keyboard=None):
         if att:
             with _VK_MASCOT_LOCK:
                 _VK_MASCOT_CACHE.pop(effective_art, None)
+            core.delete_cached_mascot_media('vk', effective_art)
         send_vk_msg(vk, peer_id, text, keyboard=keyboard)
 
 
@@ -2901,13 +2927,22 @@ def run_vk_bot():
     core.VK_NOTIFY_GROUP_HOOK = notify_vk_group_users
     core.VK_QUEUE_SIZE_HOOK = _VK_SEND_QUEUE.qsize
     longpoll = VkBotLongPoll(_VK_SESSION, VK_GROUP_ID)
+    executor = ThreadPoolExecutor(max_workers=8)
     print('VK-бот СИ УУНиТ (полноценный) запущен и синхронизирован с Telegram!')
     while True:
         try:
             for event in longpoll.listen():
                 if event.type == VkBotEventType.MESSAGE_NEW and event.from_user:
                     msg = event.obj.message
-                    handle_message(_VK_API, msg['from_id'], msg['peer_id'], msg.get('text', ''), msg.get('payload'), msg.get('attachments'))
+                    executor.submit(
+                        handle_message,
+                        _VK_API,
+                        msg['from_id'],
+                        msg['peer_id'],
+                        msg.get('text', ''),
+                        msg.get('payload'),
+                        msg.get('attachments'),
+                    )
         except Exception as e:
             print(f'Сбой VK LongPoll, перезапуск через 5 сек: {e}')
             time.sleep(5)

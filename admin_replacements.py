@@ -79,7 +79,7 @@ from schedule_search import get_all_group_subjects, get_day_lessons_for_date
 
 
 def toggle_group_session_mode_and_notify(faculty_code, group_name, new_enabled):
-    """Переключает режим сессии для группы и обновляет клавиатуру меню у всех её студентов в TG и VK."""
+    """Переключает режим сессии для группы и уведомляет только студентов с включёнными пушами (notify_updates=1)."""
     eff_fac = faculty_code or infer_faculty_by_group(group_name)
     set_session_mode_enabled(eff_fac, group_name, new_enabled)
 
@@ -87,13 +87,15 @@ def toggle_group_session_mode_and_notify(faculty_code, group_name, new_enabled):
         cursor = conn.cursor()
         cursor.execute(
             'SELECT user_id, subscribed, is_starosta, is_hw_manager, username FROM users '
-            'WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? AND COALESCE(is_blocked, 0) = 0',
+            'WHERE (faculty = ? OR faculty IS NULL OR faculty = "") AND group_name = ? '
+            'AND COALESCE(notify_updates, 0) = 1 AND COALESCE(is_blocked, 0) = 0',
             (eff_fac, group_name),
         )
         tg_users = cursor.fetchall()
         cursor.execute(
             'SELECT vk_user_id, COALESCE(is_starosta, 0) FROM vk_users '
-            'WHERE (faculty = ? OR faculty = "") AND group_name = ? AND COALESCE(is_blocked, 0) = 0',
+            'WHERE (faculty = ? OR faculty = "") AND group_name = ? '
+            'AND COALESCE(notify_updates, 0) = 1 AND COALESCE(is_blocked, 0) = 0',
             (eff_fac, group_name),
         )
         vk_users = cursor.fetchall()
